@@ -99,7 +99,7 @@ The maintainer of this tool runs ParlayAPI.
 
 ## What CLV is not
 
-Beating the close measures the price you got compared with the last one. It is not profit and it promises nothing about future results. Under about 100 bets the average is mostly noise. Betting is for adults where it is legal (21+ in most US states). Help: 1-800-GAMBLER.
+Beating the close measures the price you got compared with the last one. It is not profit and it promises nothing about future results. Under about 100 bets the average is mostly noise. Betting is for adults where it is legal (21+ in most US states). Help: 1-800-MY-RESET.
 
 ## Tests
 
