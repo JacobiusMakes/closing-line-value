@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""clv: no-vig probabilities and closing line value on the command line.
+
+One file, Python 3.9+, standard library only. Works offline. The optional
+`fetch` command fills closing moneylines from ParlayAPI with your own key.
+
+    python clv.py novig -110 -110
+    python clv.py bet --price +120 --close +105 -125
+    python clv.py file example_bets.csv
+    python clv.py fetch bets.csv --book draftkings -o filled.csv
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+__version__ = "0.1.0"
+METHODS = ("multiplicative", "power", "shin")
+API = "https://parlay-api.com"
+
+
+# ---------------------------------------------------------------- maths
+
+def to_decimal(price, odds="auto"):
+    """Decimal odds from an American or decimal price.
+
+    auto reads anything of size 100 or more as American, the rest as decimal.
+    Use odds="decimal" for decimal longshots of 100.0 and up.
+    """
+    text = str(price).strip().replace("\u2212", "-")
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("not a price: %r" % price)
+    american = odds == "american" or (odds == "auto" and abs(value) >= 100)
+    if american:
+        if abs(value) < 100:
+            raise ValueError("American prices are +100 or more, or -100 or less: %r" % price)
+        return 1 + (value / 100 if value > 0 else 100 / -value)
+    if value <= 1:
+        raise ValueError("decimal prices are above 1: %r" % price)
+    return value
+
+
+def _bisect(f, low, high):
+    """Root of a falling function f between low and high."""
+    for _ in range(200):
+        mid = (low + high) / 2
+        if f(mid) > 0:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2
+
+
+def no_vig(decimals, method="multiplicative"):
+    """Fair probabilities for every outcome of one market.
+
+    decimals must list all outcomes (two, or three with a draw).
+    """
+    if len(decimals) < 2:
+        raise ValueError("give the price of every outcome, at least two")
+    q = [1 / d for d in decimals]
+    total = sum(q)
+    if method == "multiplicative":
+        return [x / total for x in q]
+    if method == "power":
+        k = _bisect(lambda k: sum(x ** k for x in q) - 1, 1e-6, 1000.0)
+        p = [x ** k for x in q]
+    elif method == "shin":
+        if total <= 1:          # no margin to explain
+            return [x / total for x in q]
+
+        def probs(z):
+            return [(math.sqrt(z * z + 4 * (1 - z) * x * x / total) - z) / (2 * (1 - z))
+                    for x in q]
+
+        p = probs(_bisect(lambda z: sum(probs(z)) - 1, 0.0, 0.999999))
+    else:
+        raise ValueError("unknown method: %s" % method)
+    scale = sum(p)
+    return [x / scale for x in p]
+
+
+def hold(decimals):
+    """Book margin: sum of implied probabilities minus one."""
+    return sum(1 / d for d in decimals) - 1
+
+
+def clv(bet, closing, method="multiplicative"):
+    """Compare one bet with the close.
+
+    bet: decimal price taken. closing: decimal closing prices, your side first,
+    then every other outcome. With only your side, the no-vig figure is None.
+    """
+    result = {"price_clv": bet / closing[0] - 1, "fair_prob": None, "novig_clv": None}
+    if len(closing) > 1:
+        fair = no_vig(closing, method)[0]
+        result["fair_prob"] = fair
+        result["novig_clv"] = bet * fair - 1
+    return result
+
+
+def summarize(values):
+    """Mean, share above zero and a rough 95% interval (None under two values)."""
+    n = len(values)
+    if n == 0:
+        return {"n": 0, "mean": None, "positive_share": None, "interval": None}
+    mean = sum(values) / n
+    interval = None
+    if n > 1:
+        sd = math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
+        half = 1.96 * sd / math.sqrt(n)
+        interval = (mean - half, mean + half)
+    return {"n": n, "mean": mean,
+            "positive_share": sum(v > 0 for v in values) / n, "interval": interval}
+
+
+# ---------------------------------------------------------------- CSV
+
+def read_rows(path):
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = [{(k or "").strip().lower(): (v or "").strip()
+                 for k, v in row.items() if isinstance(v, (str, type(None)))}
+                for row in csv.DictReader(f)]
+    if not rows:
+        raise ValueError("no rows in %s" % path)
+    return rows
+
+
+def grade_rows(rows, method="multiplicative", odds="auto"):
+    """Returns (graded, skipped). Columns: price, close; optional close_other,
+    close_draw, label, team, stake."""
+    graded, skipped = [], []
+    for number, row in enumerate(rows, start=2):
+        label = row.get("label") or row.get("team") or "line %d" % number
+        if not row.get("price") or not row.get("close"):
+            skipped.append((label, "no price or closing price"))
+            continue
+        try:
+            closing = [to_decimal(row[k], odds)
+                       for k in ("close", "close_other", "close_draw") if row.get(k)]
+            if row.get("close_draw") and not row.get("close_other"):
+                raise ValueError("close_draw needs close_other")
+            result = clv(to_decimal(row["price"], odds), closing, method)
+            result["stake"] = float(row.get("stake") or 1)
+        except ValueError as error:
+            skipped.append((label, str(error)))
+            continue
+        result["label"] = label
+        graded.append(result)
+    return graded, skipped
+
+
+def pct(x):
+    return "n/a" if x is None else "%+.2f%%" % (100 * x)
+
+
+def report(graded, skipped, method):
+    lines = ["%-28s %10s %10s" % ("bet", "vs price", "no-vig")]
+    for g in graded:
+        lines.append("%-28s %10s %10s" % (g["label"][:28], pct(g["price_clv"]), pct(g["novig_clv"])))
+    for label, why in skipped:
+        lines.append("skipped %s: %s" % (label[:28], why))
+    fair = [g for g in graded if g["novig_clv"] is not None]
+    for title, values in (("vs closing price", [g["price_clv"] for g in graded]),
+                          ("no-vig (%s)" % method, [g["novig_clv"] for g in fair])):
+        s = summarize(values)
+        if not s["n"]:
+            continue
+        lines.append("")
+        lines.append("%s: %d bets, average %s, %.0f%% above zero"
+                     % (title, s["n"], pct(s["mean"]), 100 * s["positive_share"]))
+        if s["interval"]:
+            lines.append("  rough 95%% range of the average: %s to %s" % tuple(map(pct, s["interval"])))
+    staked = sum(g["stake"] for g in fair)
+    if staked > 0:
+        lines.append("stake-weighted no-vig: %s"
+                     % pct(sum(g["novig_clv"] * g["stake"] for g in fair) / staked))
+    if len(graded) < 100:
+        lines.append("Small sample: under 100 bets the average says very little.")
+    lines.append("Closing line value measures the price you got. It is not profit.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- optional fetch
+
+def fetch_closing(sport, date, key):
+    """One ParlayAPI closing-odds call (costs credits). Returns a list of rows."""
+    query = urlencode({"dateFrom": date, "dateTo": date, "markets": "h2h", "limit": 5000})
+    url = "%s/v1/historical/sports/%s/closing-odds?%s" % (API, quote(sport, safe=""), query)
+    request = Request(url, headers={"X-API-Key": key, "User-Agent": "clv/" + __version__})
+    with urlopen(request, timeout=30) as response:
+        data = json.load(response)
+    if not isinstance(data, list):
+        raise ValueError("unexpected answer from the API")
+    return data
+
+
+def match_close(row, archive, book):
+    """Fill values for one bet, or a string saying why it cannot be filled."""
+    team = row["team"].casefold()
+    found = {}
+    for game in archive:
+        if game.get("bookmaker") != book or game.get("game_date") != row["date"]:
+            continue
+        for side, other in (("home", "away"), ("away", "home")):
+            names = (game.get(side + "_team"), game.get(side + "_team_raw"))
+            if team in [n.casefold() for n in names if n]:
+                mine, theirs = game.get(side + "_odds"), game.get(other + "_odds")
+                if mine is not None and theirs is not None:
+                    draw = game.get("draw_odds")
+                    key = game.get("canonical_event_id") or (game.get("commence_time"),
+                                                             game.get("home_team"))
+                    found[key] = {"close": "%+d" % mine, "close_other": "%+d" % theirs,
+                                  "close_draw": "" if draw is None else "%+d" % draw}
+    if not found:
+        return "no %s closing moneyline for this team on this UTC date" % book
+    if len(found) > 1:
+        return "more than one game matches; fill this one by hand"
+    return next(iter(found.values()))
+
+
+def fill_rows(rows, key, default_book, fetch=fetch_closing):
+    cache, problems = {}, []
+    for row in rows:
+        if row.get("close"):
+            continue
+        label = row.get("label") or row.get("team") or "?"
+        book = row.get("book") or default_book
+        if not (row.get("sport") and row.get("date") and row.get("team") and book):
+            problems.append((label, "needs sport, date, team and a book"))
+            continue
+        ids = (row["sport"], row["date"])
+        if ids not in cache:
+            cache[ids] = fetch(row["sport"], row["date"], key)
+        values = match_close(row, cache[ids], book)
+        if isinstance(values, str):
+            problems.append((label, values))
+        else:
+            row.update(values)
+    return rows, problems
+
+
+# ---------------------------------------------------------------- command line
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="clv", description="No-vig odds and closing line value.")
+    parser.add_argument("--version", action="version", version=__version__)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--method", choices=METHODS, default="multiplicative")
+    common.add_argument("--odds", choices=("auto", "american", "decimal"), default="auto")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("novig", parents=[common], help="fair probabilities of one market")
+    p.add_argument("prices", nargs="+", help="price of every outcome")
+
+    p = sub.add_parser("bet", parents=[common], help="closing line value of one bet")
+    p.add_argument("--price", required=True, help="price you took")
+    p.add_argument("--close", required=True, nargs="+",
+                   help="closing prices: your side first, then the others")
+
+    p = sub.add_parser("file", parents=[common], help="grade a CSV of bets")
+    p.add_argument("csv")
+
+    p = sub.add_parser("fetch", help="fill missing closing moneylines from ParlayAPI")
+    p.add_argument("csv", help="columns: sport,date,team,price[,book,stake,label]")
+    p.add_argument("--book", help="book to use when a row names none")
+    p.add_argument("-o", "--output", required=True)
+    return parser
+
+
+def run(args):
+    if args.command == "novig":
+        decimals = [to_decimal(x, args.odds) for x in args.prices]
+        fair = no_vig(decimals, args.method)
+        print("hold %.2f%%" % (100 * hold(decimals)))
+        for price, p in zip(args.prices, fair):
+            print("%8s  fair %.2f%%  fair decimal %.3f" % (price, 100 * p, 1 / p))
+    elif args.command == "bet":
+        result = clv(to_decimal(args.price, args.odds),
+                     [to_decimal(x, args.odds) for x in args.close], args.method)
+        print("vs closing price: %s" % pct(result["price_clv"]))
+        if result["novig_clv"] is None:
+            print("no-vig: give the other side's closing price too")
+        else:
+            print("no-vig (%s): %s, fair probability %.2f%%"
+                  % (args.method, pct(result["novig_clv"]), 100 * result["fair_prob"]))
+    elif args.command == "file":
+        print(report(*grade_rows(read_rows(args.csv), args.method, args.odds), args.method))
+    else:
+        key = os.environ.get("PARLAYAPI_KEY")
+        if not key:
+            raise ValueError("set PARLAYAPI_KEY (free at https://parlay-api.com/signup)")
+        rows, problems = fill_rows(read_rows(args.csv), key, args.book)
+        columns = list(dict.fromkeys([c for row in rows for c in row]))
+        with open(args.output, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, columns, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+        for label, why in problems:
+            print("not filled, %s: %s" % (label, why))
+        print("wrote %s" % args.output)
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        run(args)
+    except HTTPError as error:
+        print("clv: the API answered %d. 401: check the key. 403: the date is older "
+              "than your plan reads. 402 or 429: out of credits or too fast." % error.code,
+              file=sys.stderr)
+        return 1
+    except (URLError, OSError, ValueError) as error:
+        print("clv: %s" % error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
