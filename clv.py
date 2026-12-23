@@ -30,14 +30,16 @@ API = "https://parlay-api.com"
 def to_decimal(price, odds="auto"):
     """Decimal odds from an American or decimal price.
 
-    auto reads anything of size 100 or more as American, the rest as decimal.
-    Use odds="decimal" for decimal longshots of 100.0 and up.
+    A leading + or - always means American. Otherwise auto reads anything of
+    size 100 or more as American, the rest as decimal. Use odds="decimal" for
+    decimal longshots of 100.0 and up.
     """
     text = str(price).strip().replace("\u2212", "-")
     value = float(text)
     if not math.isfinite(value):
         raise ValueError("not a price: %r" % price)
-    american = odds == "american" or (odds == "auto" and abs(value) >= 100)
+    signed = text.startswith(("+", "-"))
+    american = signed or odds == "american" or (odds == "auto" and abs(value) >= 100)
     if american:
         if abs(value) < 100:
             raise ValueError("American prices are +100 or more, or -100 or less: %r" % price)
@@ -273,6 +275,11 @@ def fetch_closing(sport, date, key):
     request = Request(url, headers={"X-API-Key": key, "User-Agent": "clv/" + __version__})
     with urlopen(request, timeout=30) as response:
         data = json.load(response)
+        truncated = response.headers.get("x-archive-truncated", "false")
+    if truncated != "false":
+        # Rows are missing, so a game or a second price could be among them.
+        raise ValueError("the archive cut off the rows for %s on %s; fill these by hand"
+                         % (sport, date))
     if not isinstance(data, list):
         raise ValueError("unexpected answer from the API")
     return data
@@ -281,25 +288,40 @@ def fetch_closing(sport, date, key):
 def match_close(row, archive, book):
     """Fill values for one bet, or a string saying why it cannot be filled."""
     team = row["team"].casefold()
-    found = {}
+    games = {}
     for game in archive:
-        if game.get("bookmaker") != book or game.get("game_date") != row["date"]:
-            continue
-        for side, other in (("home", "away"), ("away", "home")):
-            names = (game.get(side + "_team"), game.get(side + "_team_raw"))
-            if team in [n.casefold() for n in names if n]:
-                mine, theirs = game.get(side + "_odds"), game.get(other + "_odds")
-                if mine is not None and theirs is not None:
-                    draw = game.get("draw_odds")
-                    key = game.get("canonical_event_id") or (game.get("commence_time"),
-                                                             game.get("home_team"))
-                    found[key] = {"close": "%+d" % mine, "close_other": "%+d" % theirs,
-                                  "close_draw": "" if draw is None else "%+d" % draw}
+        if game.get("bookmaker") == book and game.get("game_date") == row["date"]:
+            key = game.get("canonical_event_id") or (game.get("commence_time"),
+                                                     game.get("home_team"))
+            games.setdefault(key, []).append(game)
+    found = []
+    for rows in games.values():
+        # One game can have several rows that spell a team differently, so
+        # first find the team by any spelling, then read every row of the game.
+        mine_is = set()
+        for game in rows:
+            for side in ("home", "away"):
+                names = (game.get(side + "_team"), game.get(side + "_team_raw"))
+                if team in [n.casefold() for n in names if n]:
+                    mine_is.add((game.get(side + "_team") or "").casefold())
+        prices = set()
+        for game in rows:
+            for side, other in (("home", "away"), ("away", "home")):
+                if (game.get(side + "_team") or "").casefold() in mine_is:
+                    mine, theirs = game.get(side + "_odds"), game.get(other + "_odds")
+                    if mine is not None and theirs is not None:
+                        prices.add((mine, theirs, game.get("draw_odds")))
+        if prices:
+            found.append(prices)
     if not found:
         return "no %s closing moneyline for this team on this UTC date" % book
     if len(found) > 1:
         return "more than one game matches; fill this one by hand"
-    return next(iter(found.values()))
+    if len(found[0]) > 1:
+        return "the archive holds different %s closing prices for this game; fill by hand" % book
+    mine, theirs, draw = found[0].pop()
+    return {"close": "%+d" % mine, "close_other": "%+d" % theirs,
+            "close_draw": "" if draw is None else "%+d" % draw}
 
 
 def fill_rows(rows, key, default_book, fetch=fetch_closing):
@@ -314,8 +336,12 @@ def fill_rows(rows, key, default_book, fetch=fetch_closing):
             continue
         ids = (row["sport"], row["date"])
         if ids not in cache:
-            cache[ids] = fetch(row["sport"], row["date"], key)
-        values = match_close(row, cache[ids], book)
+            try:
+                cache[ids] = fetch(row["sport"], row["date"], key)
+            except ValueError as error:     # keep the other dates, do not pay twice
+                cache[ids] = str(error)
+        archive = cache[ids]
+        values = archive if isinstance(archive, str) else match_close(row, archive, book)
         if isinstance(values, str):
             problems.append((label, values))
         else:
@@ -390,14 +416,22 @@ def run(args):
         print("wrote %s" % args.output)
 
 
+def api_error(error):
+    """One line for a refused call, in the API's own words when it sends them."""
+    try:
+        detail = json.loads(error.read())["detail"]
+        return "the API answered %d %s: %s" % (error.code, detail["error"], detail["message"])
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return ("the API answered %d. 401: check the key. 403: out of credits, or the date "
+                "is older than your plan reads. 429: too fast." % error.code)
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         run(args)
     except HTTPError as error:
-        print("clv: the API answered %d. 401: check the key. 403: the date is older "
-              "than your plan reads. 402 or 429: out of credits or too fast." % error.code,
-              file=sys.stderr)
+        print("clv: %s" % api_error(error), file=sys.stderr)
         return 1
     except (URLError, OSError, ValueError) as error:
         print("clv: %s" % error, file=sys.stderr)

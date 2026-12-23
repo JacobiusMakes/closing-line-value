@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 import clv
 
@@ -112,6 +113,67 @@ class Fill(unittest.TestCase):
         two = ARCHIVE + [dict(ARCHIVE[0], canonical_event_id="b")]
         _, problems = clv.fill_rows(self.rows(), "k", "draftkings", lambda *a: two)
         self.assertIn("more than one", problems[0][1])
+
+
+    def test_two_different_closes_are_not_guessed(self):
+        # The second row spells the other team differently, as the archive does.
+        second = dict(ARCHIVE[0], home_odds=130, away_odds=-150, away_team_raw="B. State")
+        for team in ("Alpha", "Beta", "B. State"):
+            rows, problems = clv.fill_rows(self.rows(team=team), "k", "draftkings",
+                                           lambda *a: ARCHIVE + [second])
+            self.assertNotIn("close", rows[0])
+            self.assertIn("different draftkings closing prices", problems[0][1])
+        # The same price twice is not a conflict.
+        same = dict(ARCHIVE[0], away_team_raw="B. State")
+        rows, problems = clv.fill_rows(self.rows(team="B. State"), "k", "draftkings",
+                                       lambda *a: ARCHIVE + [same])
+        self.assertEqual((problems, rows[0]["close"]), ([], "-125"))
+
+
+class Response(io.BytesIO):
+    def __init__(self, truncated):
+        super().__init__(b"[]")
+        self.headers = {"x-archive-truncated": truncated}
+
+
+class Api(unittest.TestCase):
+    def test_cut_off_answer_is_not_used(self):
+        with mock.patch.object(clv, "urlopen", lambda *a, **k: Response("false")):
+            self.assertEqual(clv.fetch_closing("x", "2026-12-21", "k"), [])
+        calls = []
+
+        def cut(*a, **k):
+            calls.append(1)
+            return Response("game_lines")
+
+        rows = [{"sport": "x", "date": "2026-12-21", "team": t} for t in ("Alpha", "Beta")]
+        with mock.patch.object(clv, "urlopen", cut):
+            _, problems = clv.fill_rows(rows, "k", "draftkings")
+        self.assertEqual((len(problems), len(calls)), (2, 1))
+        self.assertIn("cut off", problems[0][1])
+
+    def error_text(self, body):
+        def refuse(args):
+            raise HTTPError("u", 403, "Forbidden", {}, io.BytesIO(body))
+
+        err = io.StringIO()
+        with mock.patch.object(clv, "run", refuse), contextlib.redirect_stderr(err):
+            self.assertEqual(clv.main(["novig", "-110", "-110"]), 1)
+        return err.getvalue()
+
+    def test_refusal_uses_the_api_words(self):
+        text = self.error_text(b'{"detail": {"error": "OUT_OF_USAGE_CREDITS", '
+                               b'"message": "No credits left."}}')
+        self.assertIn("403 OUT_OF_USAGE_CREDITS: No credits left.", text)
+        self.assertNotIn("older than", text)
+        self.assertIn("403: out of credits, or the date", self.error_text(b"<html>"))
+
+
+class Signs(unittest.TestCase):
+    def test_a_sign_means_american_even_with_decimal(self):
+        self.assertEqual(clv.to_decimal("-125", "decimal"), 1.8)
+        self.assertEqual(clv.to_decimal("+105", "decimal"), 2.05)
+        self.assertEqual(clv.to_decimal("105", "decimal"), 105)
 
 
 class Stakes(unittest.TestCase):

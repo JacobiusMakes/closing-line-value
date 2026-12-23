@@ -61,7 +61,7 @@ python3 clv.py score my_forecasts.csv           # your model against the close
 
 For `file`, the CSV needs `price` and `close`. Optional: `close_other` (the other side), `close_draw`, `label`, `stake` (zero or more). See [example_bets.csv](example_bets.csv), which is fictional. Spreads and totals work the same way if the closing line is the same number you bet; if the line moved, price CLV is not comparable.
 
-Prices of size 100 or more are read as American, the rest as decimal. Pass `--odds decimal` if you have decimal prices of 100 or more.
+A price with a leading + or - is read as American. Without a sign, size 100 or more is American and the rest is decimal. Pass `--odds decimal` if you have decimal prices of 100 or more.
 
 ## The maths
 
@@ -93,7 +93,7 @@ Know the limits first:
 - `fetch` fills `close`, `close_other` and `close_draw` for one team per row. You add `prob` and `result` yourself.
 - The free plan is for personal evaluation and non-commercial research; see the [terms](https://parlay-api.com/terms).
 - Closing game lines per book begin in May 2026, with gaps. Coverage differs by book and sport.
-- A row it cannot match is left empty and listed, never guessed.
+- A row it cannot match is left empty and listed, never guessed. That includes a game for which the archive holds two different closing prices from the book, and a date with too many rows for one call.
 
 The maintainer of this tool runs ParlayAPI.
 
