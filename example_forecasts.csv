@@ -1,0 +1,9 @@
+label,prob,close,close_other,close_draw,result
+Fictional Owls,0.62,-135,+115,,1
+Fictional Foxes,0.41,+145,-170,,0
+Fictional Herons,0.55,-110,-110,,0
+Fictional Badgers,0.70,-190,+160,,1
+Fictional Otters,0.35,+175,-210,,1
+Fictional Ravens,0.48,+100,-120,,0
+Fictional Lynx soccer,0.44,2.20,3.10,3.40,1
+Fictional Moose,0.58,-150,+130,,1

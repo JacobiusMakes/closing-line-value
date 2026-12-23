@@ -1,6 +1,43 @@
-# closing-line-value
+# Is your model better than the closing line?
 
-No-vig probabilities and closing line value (CLV) from the command line. One Python file, standard library only, works offline with any sportsbook or exchange prices you have.
+`closing-line-value` answers that from a CSV, and also does no-vig probabilities and closing line value (CLV). One Python file, standard library only, works offline with any sportsbook or exchange prices you have.
+
+```bash
+git clone https://github.com/JacobiusMakes/closing-line-value && cd closing-line-value
+python3 clv.py score example_forecasts.csv
+```
+
+```
+games: 8
+lower is better                   Brier  log loss
+your model                       0.2310    0.6538
+no-vig close (multiplicative)    0.2377    0.6691
+Brier, model minus close: -0.0067 (rough 95% range -0.0304 to +0.0170)
+Warning: under 200 games. This cannot tell your model from the close.
+A better score is not a profit: the prices you can bet include a margin.
+```
+
+Those games and probabilities are fictional. They show the output, not a result.
+
+## Score your forecasts
+
+The CSV needs `prob` (your probability that the side priced in `close` wins), `close`, `close_other` (both closing prices) and `result` (1/0 or win/loss). Optional: `close_draw`, `label`. In a three-way market `result` is 0 if your side did not win, including a draw. Leave pushes and voided games out.
+
+Both columns are scored on exactly the same games. Brier is the mean of `(p - result)^2`; log loss is the mean of `-ln(p given to what happened)`. Lower is better for both. Under 200 games the tool warns you, and more than 200 does not by itself make a gap real: read the range.
+
+Write your forecast down before the game starts, and do not show the closing price to the model.
+
+### Scoring a language model
+
+[llm_example.py](llm_example.py) is about 30 lines: it reads a model's replies, turns them into rows and scores them against the close. Its replies are fictional and it calls no model and no network. Replace `REPLIES` with what your model said.
+
+```bash
+python3 llm_example.py
+```
+
+## Closing line value
+
+One bet, without cloning:
 
 ```bash
 curl -O https://raw.githubusercontent.com/JacobiusMakes/closing-line-value/main/clv.py
@@ -19,9 +56,10 @@ python3 clv.py novig -110 -110                  # fair probabilities and hold
 python3 clv.py novig 2.0 3.5 3.8 --method shin  # three-way market, decimal prices
 python3 clv.py bet --price 3.40 --close 3.10 2.30 3.30
 python3 clv.py file my_bets.csv                 # grade a whole log
+python3 clv.py score my_forecasts.csv           # your model against the close
 ```
 
-The CSV needs `price` and `close`. Optional: `close_other` (the other side), `close_draw`, `label`, `stake`. See [example_bets.csv](example_bets.csv), which is fictional. Spreads and totals work the same way if the closing line is the same number you bet; if the line moved, price CLV is not comparable.
+For `file`, the CSV needs `price` and `close`. Optional: `close_other` (the other side), `close_draw`, `label`, `stake` (zero or more). See [example_bets.csv](example_bets.csv), which is fictional. Spreads and totals work the same way if the closing line is the same number you bet; if the line moved, price CLV is not comparable.
 
 Prices of size 100 or more are read as American, the rest as decimal. Pass `--odds decimal` if you have decimal prices of 100 or more.
 
@@ -41,7 +79,7 @@ The methods disagree most on long shots. Pick one and keep it.
 The tool does not need it. If you want closing prices filled in for you, use your own key ([free](https://parlay-api.com/signup): 1,000 credits a month, no card):
 
 ```bash
-export PARLAYAPI_KEY=your_key
+export PARLAY_API_KEY=your_key
 python3 clv.py fetch bets.csv --book draftkings -o filled.csv
 python3 clv.py file filled.csv
 ```
@@ -51,7 +89,9 @@ python3 clv.py file filled.csv
 Know the limits first:
 
 - One call per sport and date in the file, at the closing-odds cost listed at https://parlay-api.com/v1/meta/credit-costs.
-- A plan only reads so far back: Free 48 hours, Starter 7 days, Pro 30 days, Business 90 days, Enterprise 1 year, Scale 10 years. On the free plan, run it within two days of the game.
+- A plan only reads so far back: Free 48 hours, Starter 7 days, Pro 30 days, Business 90 days, Enterprise 1 year, Scale 10 years. **The free plan reads only 48 hours back**, so run `fetch` within two days of the game.
+- `fetch` fills `close`, `close_other` and `close_draw` for one team per row. You add `prob` and `result` yourself.
+- The free plan is for personal evaluation and non-commercial research; see the [terms](https://parlay-api.com/terms).
 - Closing game lines per book begin in May 2026, with gaps. Coverage differs by book and sport.
 - A row it cannot match is left empty and listed, never guessed.
 

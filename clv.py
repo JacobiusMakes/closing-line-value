@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""clv: no-vig probabilities and closing line value on the command line.
+"""clv: no-vig odds, closing line value, and your model against the close.
 
 One file, Python 3.9+, standard library only. Works offline. The optional
 `fetch` command fills closing moneylines from ParlayAPI with your own key.
@@ -7,6 +7,7 @@ One file, Python 3.9+, standard library only. Works offline. The optional
     python clv.py novig -110 -110
     python clv.py bet --price +120 --close +105 -125
     python clv.py file example_bets.csv
+    python clv.py score example_forecasts.csv
     python clv.py fetch bets.csv --book draftkings -o filled.csv
 """
 import argparse
@@ -132,6 +133,14 @@ def read_rows(path):
     return rows
 
 
+def to_stake(text):
+    """Stake as a number of zero or more; 1 when the cell is empty."""
+    value = float(text or 1)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("stake must be zero or more: %r" % text)
+    return value
+
+
 def grade_rows(rows, method="multiplicative", odds="auto"):
     """Returns (graded, skipped). Columns: price, close; optional close_other,
     close_draw, label, team, stake."""
@@ -147,7 +156,7 @@ def grade_rows(rows, method="multiplicative", odds="auto"):
             if row.get("close_draw") and not row.get("close_other"):
                 raise ValueError("close_draw needs close_other")
             result = clv(to_decimal(row["price"], odds), closing, method)
-            result["stake"] = float(row.get("stake") or 1)
+            result["stake"] = to_stake(row.get("stake"))
         except ValueError as error:
             skipped.append((label, str(error)))
             continue
@@ -184,6 +193,74 @@ def report(graded, skipped, method):
     if len(graded) < 100:
         lines.append("Small sample: under 100 bets the average says very little.")
     lines.append("Closing line value measures the price you got. It is not profit.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- forecasts
+
+RESULTS = {"1": 1, "win": 1, "won": 1, "0": 0, "loss": 0, "lost": 0}
+
+
+def score_rows(rows, method="multiplicative", odds="auto"):
+    """Score forecasts and the no-vig close on the same games.
+
+    Columns: prob (your probability, between 0 and 1, that the side priced in
+    close wins), close, close_other, result (1/0 or win/loss); optional
+    close_draw and label. Returns (scored, skipped).
+    """
+    scored, skipped = [], []
+    for number, row in enumerate(rows, start=2):
+        label = row.get("label") or "line %d" % number
+        try:
+            if not row.get("close") or not row.get("close_other"):
+                raise ValueError("needs both closing prices")
+            y = RESULTS.get(str(row.get("result", "")).lower())
+            if y is None:
+                raise ValueError("result must be 1, 0, win or loss")
+            try:
+                prob = float(row.get("prob") or "")
+            except ValueError:
+                prob = math.nan
+            if not 0 < prob < 1:
+                raise ValueError("prob must be above 0 and below 1")
+            closing = [to_decimal(row[k], odds)
+                       for k in ("close", "close_other", "close_draw") if row.get(k)]
+            fair = no_vig(closing, method)[0]
+        except ValueError as error:
+            skipped.append((label, str(error)))
+            continue
+        scored.append({"label": label, "prob": prob, "fair": fair, "result": y})
+    return scored, skipped
+
+
+def brier(p, y):
+    return (p - y) ** 2
+
+
+def log_loss(p, y):
+    return -math.log(p if y else 1 - p)
+
+
+def score_report(scored, skipped, method):
+    lines = ["skipped %s: %s" % (label[:28], why) for label, why in skipped]
+    n = len(scored)
+    if not n:
+        return "\n".join(lines + ["no games to score"])
+    lines.append("games: %d" % n)
+    lines.append("%-30s %8s %9s" % ("lower is better", "Brier", "log loss"))
+    for title, column in (("your model", "prob"), ("no-vig close (%s)" % method, "fair")):
+        lines.append("%-30s %8.4f %9.4f"
+                     % (title,
+                        sum(brier(g[column], g["result"]) for g in scored) / n,
+                        sum(log_loss(g[column], g["result"]) for g in scored) / n))
+    gap = summarize([brier(g["prob"], g["result"]) - brier(g["fair"], g["result"])
+                     for g in scored])
+    if gap["interval"]:
+        lines.append("Brier, model minus close: %+.4f (rough 95%% range %+.4f to %+.4f)"
+                     % ((gap["mean"],) + gap["interval"]))
+    if n < 200:
+        lines.append("Warning: under 200 games. This cannot tell your model from the close.")
+    lines.append("A better score is not a profit: the prices you can bet include a margin.")
     return "\n".join(lines)
 
 
@@ -267,6 +344,10 @@ def build_parser():
     p = sub.add_parser("file", parents=[common], help="grade a CSV of bets")
     p.add_argument("csv")
 
+    p = sub.add_parser("score", parents=[common],
+                       help="your probabilities against the no-vig close")
+    p.add_argument("csv", help="columns: prob,close,close_other,result[,close_draw,label]")
+
     p = sub.add_parser("fetch", help="fill missing closing moneylines from ParlayAPI")
     p.add_argument("csv", help="columns: sport,date,team,price[,book,stake,label]")
     p.add_argument("--book", help="book to use when a row names none")
@@ -292,10 +373,12 @@ def run(args):
                   % (args.method, pct(result["novig_clv"]), 100 * result["fair_prob"]))
     elif args.command == "file":
         print(report(*grade_rows(read_rows(args.csv), args.method, args.odds), args.method))
+    elif args.command == "score":
+        print(score_report(*score_rows(read_rows(args.csv), args.method, args.odds), args.method))
     else:
-        key = os.environ.get("PARLAYAPI_KEY")
+        key = os.environ.get("PARLAY_API_KEY") or os.environ.get("PARLAYAPI_KEY")
         if not key:
-            raise ValueError("set PARLAYAPI_KEY (free at https://parlay-api.com/signup)")
+            raise ValueError("set PARLAY_API_KEY (free at https://parlay-api.com/signup)")
         rows, problems = fill_rows(read_rows(args.csv), key, args.book)
         columns = list(dict.fromkeys([c for row in rows for c in row]))
         with open(args.output, "w", newline="", encoding="utf-8") as f:

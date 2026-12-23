@@ -3,6 +3,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import clv
 
@@ -111,6 +112,75 @@ class Fill(unittest.TestCase):
         two = ARCHIVE + [dict(ARCHIVE[0], canonical_event_id="b")]
         _, problems = clv.fill_rows(self.rows(), "k", "draftkings", lambda *a: two)
         self.assertIn("more than one", problems[0][1])
+
+
+class Stakes(unittest.TestCase):
+    def test_bad_stakes_are_skipped(self):
+        rows = [{"price": "-110", "close": "-110", "close_other": "-110", "stake": s}
+                for s in ("nan", "-5", "inf", "0", "")]
+        graded, skipped = clv.grade_rows(rows)
+        self.assertEqual([g["stake"] for g in graded], [0.0, 1.0])
+        self.assertEqual(len(skipped), 3)
+
+
+class Score(unittest.TestCase):
+    def game(self, **change):
+        row = {"prob": "0.6", "close": "-110", "close_other": "-110", "result": "win"}
+        row.update(change)
+        return row
+
+    def test_by_hand(self):
+        scored, skipped = clv.score_rows([self.game(), self.game(result="0")])
+        self.assertEqual(skipped, [])
+        out = clv.score_report(scored, skipped, "multiplicative")
+        # model: (0.16 + 0.36) / 2 = 0.26; close at 0.5 each: 0.25
+        self.assertRegex(out, r"your model +0\.2600 +0\.7136")
+        self.assertRegex(out, r"no-vig close \(multiplicative\) +0\.2500 +0\.6931")
+        self.assertIn("games: 2", out)
+        self.assertIn("under 200 games", out)
+
+    def test_bad_rows_are_skipped(self):
+        bad = [self.game(prob=p) for p in ("0", "1", "nan", "60", "", "x")]
+        bad += [self.game(result="push"), self.game(close_other="")]
+        scored, skipped = clv.score_rows(bad)
+        self.assertEqual((len(scored), len(skipped)), (0, 8))
+        self.assertIn("no games to score", clv.score_report(scored, skipped, "shin"))
+
+    def test_no_warning_at_200(self):
+        scored, skipped = clv.score_rows([self.game()] * 200)
+        self.assertNotIn("under 200", clv.score_report(scored, skipped, "power"))
+
+    def test_examples_run_offline(self):
+        out = io.StringIO()
+        here = os.path.dirname(os.path.abspath(__file__))
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(clv.main(["score", os.path.join(here, "example_forecasts.csv")]), 0)
+        self.assertIn("games: 8", out.getvalue())
+        import llm_example
+        scored, skipped = clv.score_rows(list(llm_example.rows()))
+        self.assertEqual((len(scored), len(skipped)), (7, 1))
+
+
+class Key(unittest.TestCase):
+    def test_fetch_reads_both_names_current_first(self):
+        used = []
+
+        def fake(rows, key, book):
+            used.append(key)
+            return rows, []
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "in.csv")
+            with open(source, "w") as f:
+                f.write("sport,date,team,price\nx,2026-12-21,Alpha,+120\n")
+            args = ["fetch", source, "-o", os.path.join(folder, "out.csv")]
+            both = {"PARLAY_API_KEY": "current", "PARLAYAPI_KEY": "legacy"}
+            for env in (both, {"PARLAYAPI_KEY": "legacy"}):
+                with mock.patch.object(clv, "fill_rows", fake), \
+                        mock.patch.dict(os.environ, env, clear=True), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(clv.main(args), 0)
+        self.assertEqual(used, ["current", "legacy"])
 
 
 if __name__ == "__main__":
