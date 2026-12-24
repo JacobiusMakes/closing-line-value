@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import io
 import os
 import tempfile
@@ -144,23 +145,55 @@ class Friction(unittest.TestCase):
         self.assertIn("books with one: ", self.fill([self.row()], ARCHIVE, "nobook")[0][1])
         game = dict(ARCHIVE[0], home_team="Boston Celtics", home_team_raw="Boston Celtics")
         rows = [self.row(team="Celtics")]
-        self.assertIn("did you mean Boston Celtics?", self.fill(rows, [game])[0][1])
+        why = self.fill(rows, [game])[0][1]
+        self.assertIn("teams with one: Beta, Boston Celtics", why)
         self.assertNotIn("close", rows[0])
+
+    def playing(self, *names):
+        return [dict(ARCHIVE[0], canonical_event_id=name, home_team=name, home_team_raw=name,
+                     away_team="Zulu", away_team_raw="Zulu") for name in names]
 
     def test_another_team_is_never_suggested(self):
         pairs = [("Los Angeles Lakers", "Los Angeles Clippers"),
                  ("New York Rangers", "New York Islanders"),
                  ("Manchester United", "Manchester City"),
-                 ("New York Giants", "New York Jets"),
-                 ("Boston Celtics", "Boston Bruins"), ("Kansas", "Arkansas Razorbacks")]
+                 ("Boston Celtics", "Boston Bruins"), ("Kansas", "Arkansas Razorbacks"),
+                 ("Eastern Michigan", "Western Michigan"),
+                 ("Northern Illinois", "Southern Illinois"),
+                 ("Western Washington", "Eastern Washington"),
+                 ("Washington", "Washington State"), ("Oregon", "Oregon State"),
+                 ("Michigan", "Central Michigan"), ("Tennessee", "Tennessee Tech"),
+                 ("Milan", "Inter Milan"), ("City", "Manchester City"),
+                 ("Sox", "Chicago White Sox"), ("Miami", "Miami (OH)")]
         for asked, playing in pairs:
-            game = dict(ARCHIVE[0], home_team=playing, home_team_raw=playing)
-            why = self.fill([self.row(team=asked)], [game])[0][1]
+            why = self.fill([self.row(team=asked)], self.playing(playing))[0][1]
             self.assertNotIn("did you mean", why, asked)
-        game = dict(ARCHIVE[0], home_team="Boston Celtics", home_team_raw="Boston Celtics")
-        for typo in ("Bostn Celtics", "boston celtic"):
-            why = self.fill([self.row(team=typo)], [game])[0][1]
-            self.assertIn("did you mean Boston Celtics?", why, typo)
+            self.assertIn(playing, why, asked)      # listed with the others, not picked
+
+    def test_the_same_name_written_differently_is_suggested(self):
+        for asked, playing in [("Montreal Canadiens", "Montr\u00e9al Canadiens"),
+                               ("St Louis Blues", "St. Louis Blues"),
+                               ("Miami OH", "Miami (OH)")]:
+            rows = [self.row(team=asked)]
+            why = self.fill(rows, self.playing(playing))[0][1]
+            self.assertIn("did you mean %s?" % playing, why, asked)
+            self.assertNotIn("close", rows[0])
+
+    def test_college_basketball_message_says_school_names(self):
+        rows = [self.row(sport="basketball_ncaab", team="Arkansas Razorbacks")]
+        self.assertIn("school name only", self.fill(rows, self.playing("Arkansas"))[0][1])
+        rows = [self.row(team="Arkansas Razorbacks")]
+        self.assertNotIn("school name only", self.fill(rows, self.playing("Arkansas"))[0][1])
+
+    def test_body_cut_off_keeps_rows(self):
+        def cut(sport, date, key):
+            if date == "2026-12-21":
+                return ARCHIVE
+            raise http.client.IncompleteRead(b"[")
+
+        rows = [self.row(), self.row(date="2026-12-22")]
+        rows, problems = clv.fill_rows(rows, "k", "draftkings", cut)
+        self.assertEqual((rows[0]["close"], len(problems)), ("+105", 1))
 
     def test_book_in_capitals_is_matched(self):
         rows = [self.row()]

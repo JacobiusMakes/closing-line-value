@@ -12,12 +12,13 @@ One file, Python 3.9+, standard library only. Works offline. The optional
 """
 import argparse
 import csv
-import difflib
 import json
 import math
 import os
 import re
 import sys
+import unicodedata
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -344,17 +345,25 @@ def why_not_found(row, archive, book):
         return ("no %s closing moneyline on this UTC date; books with one: %s"
                 % (book, ", ".join(books) or "none"))
     why = "no %s closing moneyline for this team on this UTC date" % book
-    names = sorted({g.get(side + "_team") or "" for g in games for side in ("home", "away")})
-    team = row["team"].casefold()
-    # A wrong suggestion would fill another team's close, so only whole words of a
-    # name or a near typo count. The high cutoff keeps Lakers from Clippers.
-    word = re.compile(r"(?<!\w)%s(?!\w)" % re.escape(team))
-    folded = {n.casefold(): n for n in names if n}
-    near = ([n for n in names if word.search(n.casefold())]
-            or [folded[n] for n in difflib.get_close_matches(team, list(folded), 3, 0.88)])
-    if near and team not in [n.casefold() for n in near]:
-        why += "; did you mean %s?" % " or ".join(near[:3])
+    names = sorted({g.get(side + "_team") or "" for g in games for side in ("home", "away")} - {""})
+    # A wrong suggestion would fill another team's close, and similar names are often
+    # two teams (Eastern and Western Michigan). So only the same name written another
+    # way is suggested. Otherwise list the names and let the reader choose.
+    same = [n for n in names if plain(n) == plain(row["team"])]
+    if same and row["team"].casefold() not in [n.casefold() for n in same]:
+        why += "; did you mean %s?" % " or ".join(same)
+    else:
+        why += "; teams with one: %s" % ", ".join(names)
+    if row.get("sport") == "basketball_ncaab":
+        why += " (college teams go by the school name only: Arkansas, not Arkansas Razorbacks)"
     return why
+
+
+def plain(name):
+    """A name without accents, punctuation and case."""
+    text = unicodedata.normalize("NFKD", name.casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
 
 
 def fill_rows(rows, key, default_book, fetch=fetch_closing):
@@ -385,7 +394,7 @@ def fill_rows(rows, key, default_book, fetch=fetch_closing):
                 # A server error (500 and up) may pass, so go on to the next date.
                 if 400 < error.code < 500 and "HISTORICAL_LIMIT" not in cache[ids]:
                     stopped = cache[ids]
-            except (URLError, OSError) as error:    # no connection: save what is filled
+            except (URLError, OSError, HTTPException) as error:    # no connection: save what is filled
                 cache[ids] = stopped = "no answer from the API: %s" % error
         archive = cache[ids]
         values = archive if isinstance(archive, str) else match_close(row, archive, book)
@@ -483,7 +492,7 @@ def main(argv=None):
     except HTTPError as error:
         print("clv: %s" % api_error(error), file=sys.stderr)
         return 1
-    except (URLError, OSError, ValueError) as error:
+    except (URLError, OSError, HTTPException, ValueError) as error:
         print("clv: %s" % error, file=sys.stderr)
         return 1
     return 0
