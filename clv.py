@@ -346,8 +346,12 @@ def why_not_found(row, archive, book):
     why = "no %s closing moneyline for this team on this UTC date" % book
     names = sorted({g.get(side + "_team") or "" for g in games for side in ("home", "away")})
     team = row["team"].casefold()
-    near = ([n for n in names if team in n.casefold()]
-            or difflib.get_close_matches(row["team"], names, 3))
+    # A wrong suggestion would fill another team's close, so only whole words of a
+    # name or a near typo count. The high cutoff keeps Lakers from Clippers.
+    word = re.compile(r"(?<!\w)%s(?!\w)" % re.escape(team))
+    folded = {n.casefold(): n for n in names if n}
+    near = ([n for n in names if word.search(n.casefold())]
+            or [folded[n] for n in difflib.get_close_matches(team, list(folded), 3, 0.88)])
     if near and team not in [n.casefold() for n in near]:
         why += "; did you mean %s?" % " or ".join(near[:3])
     return why
@@ -360,12 +364,13 @@ def fill_rows(rows, key, default_book, fetch=fetch_closing):
         if row.get("close"):
             continue
         label = row.get("label") or row.get("team") or "?"
-        book = row.get("book") or default_book
+        book = (row.get("book") or default_book or "").casefold()
         if not (row.get("sport") and row.get("date") and row.get("team") and book):
             problems.append((label, "needs sport, date, team and a book"))
             continue
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["date"]):
-            problems.append((label, "date must be YYYY-MM-DD, not %r" % row["date"]))
+            problems.append((label, "date must be a real date written YYYY-MM-DD, "
+                                    "like 2026-12-23, not %r" % row["date"]))
             continue
         ids = (row["sport"], row["date"])
         if ids not in cache:
@@ -377,8 +382,11 @@ def fill_rows(rows, key, default_book, fetch=fetch_closing):
                 cache[ids] = api_error(error)
                 # A date the plan cannot read says nothing about the other dates.
                 # A bad key, no credits or too many calls would refuse them all.
-                if error.code != 400 and "HISTORICAL_LIMIT" not in cache[ids]:
+                # A server error (500 and up) may pass, so go on to the next date.
+                if 400 < error.code < 500 and "HISTORICAL_LIMIT" not in cache[ids]:
                     stopped = cache[ids]
+            except (URLError, OSError) as error:    # no connection: save what is filled
+                cache[ids] = stopped = "no answer from the API: %s" % error
         archive = cache[ids]
         values = archive if isinstance(archive, str) else match_close(row, archive, book)
         if isinstance(values, str):

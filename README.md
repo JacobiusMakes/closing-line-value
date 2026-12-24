@@ -103,7 +103,7 @@ Know the limits first:
 - The free plan is for personal evaluation and non-commercial research; see the [terms](https://parlay-api.com/terms).
 - Closing game lines per book begin in May 2026, with gaps. Coverage differs by book and sport.
 - A row it cannot match is left empty and listed with the reason, never guessed. That includes a game for which the archive holds two different closing prices from the book, and a date with too many rows for one call.
-- A date older than your plan reads is listed and the other dates are still filled. When the credits run out or the key is refused, it stops calling and prints what the API said; rows already filled are saved.
+- A date older than your plan reads is listed and the other dates are still filled. When the credits run out or the key is refused, it stops calling and prints what the API said; rows already filled are saved. A lost connection stops it the same way. After a server error it lists that date and goes on to the next.
 
 The maintainer of this tool runs ParlayAPI.
 

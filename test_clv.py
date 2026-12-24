@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 from unittest import mock
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import clv
 
@@ -146,6 +146,44 @@ class Friction(unittest.TestCase):
         rows = [self.row(team="Celtics")]
         self.assertIn("did you mean Boston Celtics?", self.fill(rows, [game])[0][1])
         self.assertNotIn("close", rows[0])
+
+    def test_another_team_is_never_suggested(self):
+        pairs = [("Los Angeles Lakers", "Los Angeles Clippers"),
+                 ("New York Rangers", "New York Islanders"),
+                 ("Manchester United", "Manchester City"),
+                 ("New York Giants", "New York Jets"),
+                 ("Boston Celtics", "Boston Bruins"), ("Kansas", "Arkansas Razorbacks")]
+        for asked, playing in pairs:
+            game = dict(ARCHIVE[0], home_team=playing, home_team_raw=playing)
+            why = self.fill([self.row(team=asked)], [game])[0][1]
+            self.assertNotIn("did you mean", why, asked)
+        game = dict(ARCHIVE[0], home_team="Boston Celtics", home_team_raw="Boston Celtics")
+        for typo in ("Bostn Celtics", "boston celtic"):
+            why = self.fill([self.row(team=typo)], [game])[0][1]
+            self.assertIn("did you mean Boston Celtics?", why, typo)
+
+    def test_book_in_capitals_is_matched(self):
+        rows = [self.row()]
+        self.assertEqual(self.fill(rows, ARCHIVE, "DraftKings"), [])
+        self.assertEqual(rows[0]["close"], "+105")
+
+    def test_server_error_goes_on_and_lost_connection_keeps_rows(self):
+        calls = []
+        rows = [self.row(date="2026-12-22"), self.row()]
+        rows, problems = clv.fill_rows(rows, "k", "draftkings",
+                                       self.refusing(503, "DOWN", calls))
+        self.assertEqual((rows[1]["close"], len(problems), len(calls)), ("+105", 1, 2))
+
+        def cut(sport, date, key):
+            calls.append(date)
+            if date == "2026-12-21":
+                return ARCHIVE
+            raise URLError("timed out")
+
+        del calls[:]
+        rows = [self.row(), self.row(date="2026-12-22"), self.row(date="2026-12-23")]
+        rows, problems = clv.fill_rows(rows, "k", "draftkings", cut)
+        self.assertEqual((rows[0]["close"], len(problems), len(calls)), ("+105", 2, 2))
 
     def test_date_format_is_checked_before_a_call(self):
         calls = []
