@@ -12,9 +12,11 @@ One file, Python 3.9+, standard library only. Works offline. The optional
 """
 import argparse
 import csv
+import difflib
 import json
 import math
 import os
+import re
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -35,7 +37,10 @@ def to_decimal(price, odds="auto"):
     decimal longshots of 100.0 and up.
     """
     text = str(price).strip().replace("\u2212", "-")
-    value = float(text)
+    try:
+        value = float(text)
+    except ValueError:
+        raise ValueError("not a price: %r" % price) from None
     if not math.isfinite(value):
         raise ValueError("not a price: %r" % price)
     signed = text.startswith(("+", "-"))
@@ -314,7 +319,7 @@ def match_close(row, archive, book):
         if prices:
             found.append(prices)
     if not found:
-        return "no %s closing moneyline for this team on this UTC date" % book
+        return why_not_found(row, archive, book)
     if len(found) > 1:
         return "more than one game matches; fill this one by hand"
     if len(found[0]) > 1:
@@ -324,8 +329,33 @@ def match_close(row, archive, book):
             "close_draw": "" if draw is None else "%+d" % draw}
 
 
+def why_not_found(row, archive, book):
+    """Say which part of a row matched nothing. Suggests names, never picks one."""
+    day = [g for g in archive if g.get("game_date") == row["date"]]
+    if not day:
+        return ("the archive sent no %s closing moneylines for %s: check the sport key "
+                "and the UTC date (a US evening game is usually the next day). A game "
+                "not started yet and a sport out of season have none"
+                % (row.get("sport"), row["date"]))
+    games = [g for g in day if g.get("bookmaker") == book]
+    if not games:
+        books = sorted({g["bookmaker"] for g in day
+                        if g.get("bookmaker") and not g["bookmaker"].endswith("_open")})
+        return ("no %s closing moneyline on this UTC date; books with one: %s"
+                % (book, ", ".join(books) or "none"))
+    why = "no %s closing moneyline for this team on this UTC date" % book
+    names = sorted({g.get(side + "_team") or "" for g in games for side in ("home", "away")})
+    team = row["team"].casefold()
+    near = ([n for n in names if team in n.casefold()]
+            or difflib.get_close_matches(row["team"], names, 3))
+    if near and team not in [n.casefold() for n in near]:
+        why += "; did you mean %s?" % " or ".join(near[:3])
+    return why
+
+
 def fill_rows(rows, key, default_book, fetch=fetch_closing):
     cache, problems = {}, []
+    stopped, filled = None, 0
     for row in rows:
         if row.get("close"):
             continue
@@ -334,18 +364,30 @@ def fill_rows(rows, key, default_book, fetch=fetch_closing):
         if not (row.get("sport") and row.get("date") and row.get("team") and book):
             problems.append((label, "needs sport, date, team and a book"))
             continue
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["date"]):
+            problems.append((label, "date must be YYYY-MM-DD, not %r" % row["date"]))
+            continue
         ids = (row["sport"], row["date"])
         if ids not in cache:
             try:
-                cache[ids] = fetch(row["sport"], row["date"], key)
+                cache[ids] = stopped or fetch(row["sport"], row["date"], key)
             except ValueError as error:     # keep the other dates, do not pay twice
                 cache[ids] = str(error)
+            except HTTPError as error:
+                cache[ids] = api_error(error)
+                # A date the plan cannot read says nothing about the other dates.
+                # A bad key, no credits or too many calls would refuse them all.
+                if error.code != 400 and "HISTORICAL_LIMIT" not in cache[ids]:
+                    stopped = cache[ids]
         archive = cache[ids]
         values = archive if isinstance(archive, str) else match_close(row, archive, book)
         if isinstance(values, str):
             problems.append((label, values))
         else:
             row.update(values)
+            filled += 1
+    if stopped and not filled:
+        raise ValueError(stopped)
     return rows, problems
 
 

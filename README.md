@@ -80,13 +80,20 @@ The methods disagree most on long shots. Pick one and keep it.
 
 The tool does not need it. If you want closing prices filled in for you, use your own key ([free](https://parlay-api.com/signup): 1,000 credits a month, no card):
 
+Write your bets in `bets.csv`, with the date of a game from the last two days in place of `YYYY-MM-DD`:
+
+```
+sport,date,team,price
+basketball_nba,YYYY-MM-DD,Boston Celtics,+120
+```
+
 ```bash
 export PARLAY_API_KEY=your_key
 python3 clv.py fetch bets.csv --book draftkings -o filled.csv
 python3 clv.py file filled.csv
 ```
 
-`bets.csv` columns: `sport` (for example `basketball_nba`), `date`, `team`, `price`, and optionally `book`, `stake`, `label`. `date` is the **UTC** date the game starts, so a US evening game is usually the next day. Moneylines only.
+`bets.csv` columns: `sport`, `date`, `team`, `price`, and optionally `book`, `stake`, `label`. `sport` is a key such as `basketball_nba`, `basketball_ncaab`, `americanfootball_nfl`, `icehockey_nhl` or `soccer_epl`. `date` is the **UTC** date the game starts, written YYYY-MM-DD, so a US evening game is usually the next day. `team` is the full name (`Boston Celtics`, not `Celtics`). Moneylines only.
 
 Know the limits first:
 
@@ -95,7 +102,8 @@ Know the limits first:
 - `fetch` fills `close`, `close_other` and `close_draw` for one team per row. You add `prob` and `result` yourself.
 - The free plan is for personal evaluation and non-commercial research; see the [terms](https://parlay-api.com/terms).
 - Closing game lines per book begin in May 2026, with gaps. Coverage differs by book and sport.
-- A row it cannot match is left empty and listed, never guessed. That includes a game for which the archive holds two different closing prices from the book, and a date with too many rows for one call.
+- A row it cannot match is left empty and listed with the reason, never guessed. That includes a game for which the archive holds two different closing prices from the book, and a date with too many rows for one call.
+- A date older than your plan reads is listed and the other dates are still filled. When the credits run out or the key is refused, it stops calling and prints what the API said; rows already filled are saved.
 
 The maintainer of this tool runs ParlayAPI.
 

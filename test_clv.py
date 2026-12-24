@@ -130,6 +130,60 @@ class Fill(unittest.TestCase):
         self.assertEqual((problems, rows[0]["close"]), ([], "-125"))
 
 
+class Friction(unittest.TestCase):
+    def fill(self, rows, archive, book="draftkings"):
+        return clv.fill_rows(rows, "k", book, lambda *a: archive)[1]
+
+    def row(self, **extra):
+        row = {"sport": "x", "date": "2026-12-21", "team": "Alpha", "price": "+120"}
+        row.update(extra)
+        return row
+
+    def test_says_which_part_matched_nothing(self):
+        self.assertIn("sent no x closing moneylines", self.fill([self.row()], [])[0][1])
+        self.assertIn("books with one: ", self.fill([self.row()], ARCHIVE, "nobook")[0][1])
+        game = dict(ARCHIVE[0], home_team="Boston Celtics", home_team_raw="Boston Celtics")
+        rows = [self.row(team="Celtics")]
+        self.assertIn("did you mean Boston Celtics?", self.fill(rows, [game])[0][1])
+        self.assertNotIn("close", rows[0])
+
+    def test_date_format_is_checked_before_a_call(self):
+        calls = []
+        _, problems = clv.fill_rows([self.row(date="12/21/2026")], "k", "draftkings",
+                                    lambda *a: calls.append(a))
+        self.assertIn("YYYY-MM-DD", problems[0][1])
+        self.assertEqual(calls, [])
+
+    def refusing(self, code, error, calls):
+        def fetch(sport, date, key):
+            calls.append(date)
+            if date == "2026-12-21":
+                return ARCHIVE
+            body = '{"detail": {"error": "%s", "message": "m"}}' % error
+            raise HTTPError("u", code, "no", {}, io.BytesIO(body.encode()))
+        return fetch
+
+    def test_one_old_date_does_not_lose_the_others(self):
+        calls = []
+        rows = [self.row(date="2026-12-01"), self.row(), self.row(date="2026-12-02")]
+        rows, problems = clv.fill_rows(rows, "k", "draftkings",
+                                       self.refusing(403, "HISTORICAL_LIMIT", calls))
+        self.assertEqual((rows[1]["close"], len(problems), len(calls)), ("+105", 2, 3))
+
+    def test_no_credits_stops_calling_and_keeps_what_was_filled(self):
+        calls = []
+        rows = [self.row(), self.row(date="2026-12-22"), self.row(date="2026-12-23")]
+        fetch = self.refusing(403, "OUT_OF_USAGE_CREDITS", calls)
+        rows, problems = clv.fill_rows(rows, "k", "draftkings", fetch)
+        self.assertEqual((rows[0]["close"], len(problems), len(calls)), ("+105", 2, 2))
+        with self.assertRaisesRegex(ValueError, "OUT_OF_USAGE_CREDITS"):
+            clv.fill_rows([self.row(date="2026-12-22")], "k", "draftkings", fetch)
+
+    def test_bad_price_is_named(self):
+        with self.assertRaisesRegex(ValueError, "not a price: 'abc'"):
+            clv.to_decimal("abc")
+
+
 class Response(io.BytesIO):
     def __init__(self, truncated):
         super().__init__(b"[]")
