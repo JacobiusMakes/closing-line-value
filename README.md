@@ -2,6 +2,8 @@
 
 `closing-line-value` answers that from a CSV, and also does no-vig probabilities and closing line value (CLV). One Python file, standard library only, works offline with any sportsbook or exchange prices you have.
 
+For closing moneylines to feed it, [ParlayAPI](https://parlay-api.com/?utm_source=github&utm_medium=repository&utm_campaign=clv) (I run it) has a free tier for personal evaluation and non-commercial research, with closing prices from the last 48 hours.
+
 ```bash
 git clone https://github.com/JacobiusMakes/closing-line-value && cd closing-line-value
 python3 clv.py score example_forecasts.csv
